@@ -1,22 +1,142 @@
-# Looped Transformer Toy (Ouro Reproduction + Prior Ablation)
+# Looped Transformer — Toy Reproduction + Gate Heterogeneity
 
-Toy-scale reproduction of Ouro (arXiv:2510.25741) with switchable entropy regularization:
-- `--prior_mode local`: per-token `KL(p_phi(., x_i) || uniform)` averaged over tokens (Ouro).
-- `--prior_mode global`: `KL(mean_batch(mean_seq(p_phi)) || uniform)` (Qualcomm, arXiv:2610.09013).
+Small-scale study of looped (weight-shared) language models, inspired by
+[Ouro (arXiv:2510.25741)](https://arxiv.org/abs/2510.25741) and the
+critique in [Qualcomm (arXiv:2610.09013)](https://arxiv.org/abs/2610.09013).
 
-> **Note on regularization sign:** Maximizing entropy `H(p) = log(T_max) - KL(p || uniform)` means minimizing `L = L_ce - beta * H(p) = L_ce + beta * KL(p || uniform) - beta * log(T_max)`. `src/train.py` uses `L = L_ce + beta * KL(p || uniform)` so the regularizer pulls the exit distribution toward uniform rather than away from it.
+**TL;DR:** on L=2 modular arithmetic (mod 23), a 1.6M-param looped
+transformer learns the task perfectly **only with ≥2 loops**
+(`on_eq` CE: 0.63 → 0.0009), while loop does **not** help on
+unpredictable tokens (`off_eq` CE: 2.12 → 2.12). The learned exit gate
+is **difficulty-aware** (`on_eq` exit 2.88 vs `off_eq` exit 2.52) but
+**suboptimal**: it uses mean 2.67 loops where `static_T=2` achieves the
+same loss with 2.0 — consistent with the uniform-entropy-regularization
+critique from Qualcomm.
 
-## Quickstart (CPU smoke test)
+---
+
+## Research question
+
+> On toy scale (1–2M params), does looping help at all — and does the
+> learned exit gate allocate more loops to harder tokens, or collapse
+> to a homogeneous policy?
+
+## What I built
+
+- **Decoder-only transformer with shared-weight loop** (`src/model.py`):
+  - RoPE, SwiGLU, Sandwich RMSNorm
+  - `L` unique blocks applied `T_max` times
+  - learned exit gate (`sigmoid(Linear(h_t))`, survivability-based `p_φ(t|x)`)
+  - optional residual scaling `1/sqrt(T_max)` per loop
+- **Training** (`src/train.py`): Stage I with deep supervision, entropy
+  regularization toward uniform, cosine beta warmup
+- **Eval** (`src/eval_early_exit.py`): 5 exit methods (static, random,
+  hidden-diff, logit-entropy, gate_q) + per-position CE (`on_eq` / `off_eq`)
+- **Datasets** (`src/data.py`): synthetic `mini-Mano` (mod-23 sums of
+  fixed length) + random-token stub
+
+## Results
+
+### Setup
+- Model: `d_model=128`, `n_layers=3`, `n_heads=4`, `T_max=4`, ~1.6M params
+- Task: L=2 Mano (`[a1, a2, =, total]`), vocab 8000, seq_len 64
+- Training: 20k steps, batch 4, AdamW lr=3e-4, grad clip 1.0,
+  `init_std=0.1`, `use_residual_scale=True`, beta 0→0.05 (cosine warmup 20 steps)
+
+### Per-loop loss (same checkpoint, L=2 eval)
+
+| Regime | avg_exit_step | val_loss | on_eq CE | off_eq CE |
+| --- | ---: | ---: | ---: | ---: |
+| `static_T=1` | 1.0 | 1.7478 | 0.6346 | 2.1188 |
+| `static_T=2` | 2.0 | 1.5869 | **0.0009** | 2.1156 |
+| `static_T=3` | 3.0 | 1.5865 | 0.0008 | 2.1151 |
+| `static_T=4` | 4.0 | 1.5864 | 0.0008 | 2.1149 |
+| `gate_q(q=0.5)` | 2.668 | 1.5867 | 0.0008 | 2.1154 |
+
+`on_eq` = positions where the model must predict `total` (sum of the two numbers mod 23).
+`off_eq` = all other positions (predicting unpredictable numbers).
+
+**Theoretical minimum** for L=2: `0.5 × log(23) = 1.568`. Model reaches 1.5865 — within ~1% of perfect.
+
+### Findings
+
+1. **Loop is critical for arithmetic, not for randomness.**
+   `on_eq` CE drops **700×** (0.6346 → 0.0009) when going from 1 to 2 loops.
+   `off_eq` CE is unchanged (2.12 → 2.12) — those tokens are unpredictable
+   regardless of depth.
+
+2. **Diminishing returns after 2 loops.** T=2 → T=4 gives 0.0009 → 0.0008
+   — noise-level improvement. `T_max=2` would suffice for this task.
+
+3. **Gate is difficulty-aware (heterogeneous):**
+
+   | Position type | mean exit step | std |
+   | --- | ---: | ---: |
+   | `on_eq` (arithmetic) | 2.877 | 0.217 |
+   | `off_eq` (random) | 2.519 | 0.029 |
+
+   The gate learned to allocate more compute to arithmetic positions
+   (Δ = 0.36 loops). This is the **opposite** of the homogeneous-exit
+   failure mode reported for naive entropy reg in Qualcomm (2610.09013).
+
+4. **Gate is suboptimal on the Pareto frontier.** `static_T=2` achieves
+   the same loss (1.5869) with mean 2.0 loops. `gate_q(q=0.5)` uses
+   mean **2.67** loops for 1.5867 — **33% more compute for the same loss**.
+   Ideal policy: exit at 2 on `on_eq`, exit at 1 on `off_eq` → mean ~1.25.
+   Uniform entropy reg (β=0.05) prevents gate from collapsing to this
+   policy.
+
+## Failure modes found during development
+
+These were real bugs/gotchas, worth knowing for anyone reproducing:
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Loss stuck at marginal (3.14 for L=3) | `init_std=0.02` → blocks near-identity (`rel_diff < 0.02` per loop) | `init_std=0.1` |
+| Gate collapses to exit=1 (`mean_exit_step=1.002`) | Residual over-accumulation on L=1 | `--use_residual_scale` (`1/sqrt(T_max)` per loop) |
+| 50-step smoke identical to 300-step | `if args.smoke: args.train_steps = 50` overrode CLI | `default=None` + only fallback in main |
+| Eval loss 6.07 instead of 1.57 | `gen_mini_mano` called without `min_expr_len`/`max_expr_len` → variable length | pass both args explicitly |
+| Checkpoint lost after Colab session death | `/content/` is ephemeral | save to Google Drive + periodic save every 2000 steps |
+
+## Honest limitations
+
+- **Toy scale only.** 1.6M params, L=2 Mano, one seed (42). Results may not
+  transfer to L=3+ or natural language.
+- **L=3 not learned at this scale** (20k steps, loss 2.50 = "predicts `=`
+  but not sum"). Needs larger model (`d=256, n=6`) or more steps.
+- **One task only.** No TinyStories / FineWeb. Gate behavior on natural
+  language is untested.
+- **No KV-cache modeling.** `avg_exit_step` measures gate decisions, not
+  actual inference speedup. In real batched inference, all tokens still
+  pay for `T_max` loops due to attention dependencies (see Qualcomm
+  2610.09013).
+- **Suboptimal gate.** `gate_q` uses 33% more loops than necessary for the
+  same loss — uniform entropy reg does not move gate to Pareto frontier.
+- **Random exit and other exit methods are stubbed.** Only `static_T` and
+  `gate_q` are fully implemented.
+
+## Related work
+
+- **Ouro (arXiv:2510.25741)** — looped LM with learned exit gate, entropy
+  regularization, deep supervision. Our setup reproduces Stage I only.
+- **Qualcomm critique (arXiv:2610.09013)** — shows naive uniform entropy
+  regularization gives homogeneous exit; proposes token-level adaptive
+  reg. Our finding (4) is a small-scale confirmation.
+- **nanoGPT** (Karpathy) — base transformer architecture.
+
+## Reproduce
 
 ```bash
-python src/train.py --smoke
-python src/eval_early_exit.py --smoke
-```
+# CPU smoke test (50 steps)
+python src/train.py --smoke --dataset tiny_mano --train_steps 50
 
-## Debug Hints
+# Full L=2 training (20000 steps, ~15 min on T4)
+python src/train.py --smoke --dataset tiny_mano \
+  --train_steps 20000 --mano_min_len 2 --mano_max_len 2 \
+  --log_every 1000 --use_residual_scale --lr 3e-4 \
+  --save_ckpt checkpoints/smoke_L2.pt
 
-- **Loss is NaN after step 1:** check that the causal mask is applied (`is_causal=True`, not attending to future tokens).
-- **`mean_exit_step` is always 1.0:** check that the exit gate receives `h_t` (not `h_0`), and check that `p_phi` sums to `1.0` over `t`.
-- **`loss_t` values are identical across `t`:** deep supervision is broken — verify `h_t` actually evolves (the blocks are applied each loop).
-- **Loss explodes at `T_max=4`:** try residual scaling: `h_t = h_{t-1} + (1 / sqrt(T_max)) * blocks(h_{t-1})` (`--use_residual_scale`).
-- **Fixed `beta = 0.1` collapses training to exit=1 everywhere** (per Qualcomm Appendix B). Use cosine warmup (`--beta_start`, `--beta_end`, `--beta_warmup_steps`).
+# Eval
+python src/eval_early_exit.py --smoke \
+  --ckpt checkpoints/smoke_L2.pt \
+  --dataset tiny_mano --mano_min_len 2 --mano_max_len 2
