@@ -84,7 +84,9 @@ critique from Qualcomm.
    mean **2.67** loops for 1.5867 — **33% more compute for the same loss**.
    Ideal policy: exit at 2 on `on_eq`, exit at 1 on `off_eq` → mean ~1.25.
    Uniform entropy reg (β=0.05) prevents gate from collapsing to this
-   policy.
+   policy: the uniform prior over T_max=4 has expectation **E[t] = 2.5**,
+   so entropy reg physically pulls the gate's mean exit toward ~2.5–2.7
+   even when the task is solvable in 2 loops.
 
 ## Failure modes found during development
 
@@ -119,9 +121,10 @@ These were real bugs/gotchas, worth knowing for anyone reproducing:
 
 - **Ouro (arXiv:2510.25741)** — looped LM with learned exit gate, entropy
   regularization, deep supervision. Our setup reproduces Stage I only.
-- **Qualcomm critique (arXiv:2610.09013)** — shows naive uniform entropy
-  regularization gives homogeneous exit; proposes token-level adaptive
-  reg. Our finding (4) is a small-scale confirmation.
+- **Qualcomm critique (arXiv:2610.09013)** — shows naive uniform (per-token)
+  entropy regularization gives homogeneous exit; proposes **global
+  (batch-level) prior enforcement** `KL(mean_i π_i || π^p)` + **Ragged KV
+  caching**. Our finding (4) is a small-scale confirmation.
 - **nanoGPT** (Karpathy) — base transformer architecture.
 
 ## Reproduce
