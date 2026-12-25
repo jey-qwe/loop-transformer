@@ -140,3 +140,38 @@ python src/train.py --smoke --dataset tiny_mano \
 python src/eval_early_exit.py --smoke \
   --ckpt checkpoints/smoke_L2.pt \
   --dataset tiny_mano --mano_min_len 2 --mano_max_len 2
+  What's next
+--prior_mode global (Qualcomm-style): does global entropy reg make
+the gate more aggressive (exit 1 on off_eq, 2 on on_eq)?
+
+Token-level adaptive regularization: weight entropy penalty per token
+by complexity.
+
+L=3 with d_model=256, n_layers=6 (~6M params): does loop still help
+when task is harder?
+
+3 configs × 2 seeds: 12×1 vs 6×2 vs 3×4 on L=2 → Pareto frontier
+of loss vs mean loops.
+
+License
+MIT
+
+text
+
+---
+
+## Что проверить перед коммитом
+
+1. **`LICENSE` файл** — если хочешь MIT, создай `LICENSE` в корне (или убери секцию License из README). Можно без неё.
+2. **`requirements.txt`** — если ещё нет:
+torch>=2.1
+numpy>=1.26
+matplotlib>=3.7
+
+text
+3. **`.gitignore`** — `checkpoints/` можно добавить, если не хочешь пушить 6MB чекпоинтов. Или оставить — они маленькие и полезные (можно reproduce eval без retraining).
+4. **Commit + push**:
+```powershell
+git add README.md requirements.txt
+git commit -m "docs: README with L=2 results, heterogeneity, failure modes"
+git push
