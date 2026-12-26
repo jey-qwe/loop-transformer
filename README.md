@@ -87,6 +87,24 @@ critique from Qualcomm.
    policy: the uniform prior over T_max=4 has expectation **E[t] = 2.5**,
    so entropy reg physically pulls the gate's mean exit toward ~2.5–2.7
    even when the task is solvable in 2 loops.
+  
+   ### Finding 5: Global prior (Qualcomm) — heterogeneous but not difficulty-aligned
+
+Global prior enforcement (β=0.5) trains slower than local (converges ~9k vs ~4k
+steps) but reaches similar loss (1.589 vs 1.587) with fewer mean loops (2.48
+vs 2.61). Gate heterogeneity increases substantially (std 0.947 vs 0.191), but
+difficulty alignment *decreases*: on_eq − off_eq gap shrinks from 0.358 to
+0.162.
+
+At β=0.05 (Qualcomm's setting), global prior breaks training entirely
+(loss 2.35, on_eq not learned) — small models need either higher β or
+local per-token prior as exploration.
+
+Interpretation: local per-token entropy reg yields a tight, difficulty-aware
+gate (high alignment, low variance). Global prior relaxes per-token constraint,
+allowing more spread, but this spread is not correlated with task difficulty
+(low alignment, high variance). Neither reaches Pareto-optimal policy
+(exit 2 on on_eq, 1 on off_eq, mean ~1.25).
 
 ## Failure modes found during development
 
