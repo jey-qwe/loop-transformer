@@ -106,7 +106,38 @@ allowing more spread, but this spread is not correlated with task difficulty
 (low alignment, high variance). Neither reaches Pareto-optimal policy
 (exit 2 on on_eq, 1 on off_eq, mean ~1.25).
 
-<!-- TODO: Finding 6 (Pareto sweep of hidden_diff and logit_entropy; fill after run) -->
+### Finding 6: Pareto sweep of exit strategies (local vs global)
+
+We swept threshold-based exit heuristics (`hidden_diff` over ε ∈ {0.8, 1, 2, 4, 8, 10};
+`logit_entropy` over τ ∈ {0.01, 0.05, 0.2, 0.5, 1.5, 3.0}) on both checkpoints and compared
+them against static depth and the learned gate. Pareto plot: `pareto_local_global.png`.
+
+**Local prior (β=0.05):**
+- `static_T=2` (2.0 loops, val_loss 1.5869) is the Pareto point. No adaptive method beats it
+  with fewer loops.
+- `gate_q` (2.668, 1.5867) is dominated — 33% more loops for the same loss.
+- `hidden_diff` (best: ε=4.0 → 2.660, 1.5867) matches `gate_q`, also dominated.
+  At ε=8.0 → 1.504 loops, val_loss 1.7453 with `on_eq` 0.6346 — confirms that exiting before
+  2 loops breaks the arithmetic (same `on_eq` as T=1).
+- `logit_entropy` (τ≤0.5 → 2.688, 1.5866): low entropy on `on_eq` at t=2 triggers exit, but
+  `off_eq` entropy (~3.17) never drops below τ → fallback to t=4. It spends extra loops on
+  unpredictable tokens whose loss does not change with depth (off_eq CE ≈ 2.115 at any t),
+  so it is equivalent to gate_q and dominated by `static_T=2`.
+
+**Global prior (β=0.5):**
+- `gate_q` (2.461, 1.5886) is Pareto-optimal: it beats `static_T=3` (3.0, 1.5951) and
+  `static_T=4` (4.0, 1.5942) with fewer loops. This is the regime where the learned gate
+  actually pays off — global prior's high-variance gate (std 0.95) lets it exit early on
+  some off_eq tokens while keeping `on_eq` near 2 loops.
+- `hidden_diff` (ε=4 → 2.246, 1.5980; ε=2 → 3.344, 1.5944) and `logit_entropy`
+  (τ=0.05 → 2.914, 1.5931) remain dominated by `gate_q`.
+- Absolute best loss is still local `static_T=2` (1.5869 vs global 1.5886).
+
+**Takeaway:** threshold heuristics (`hidden_diff`, `logit_entropy`) do not beat
+static_T=2 on this task. The learned gate is suboptimal under local prior (uniform entropy
+reg pulls mean exit to 2.5) but becomes Pareto-optimal under global prior — where its
+variance is high enough to allocate loops heterogeneously. However, global prior's static
+baseline is slightly worse, so local `static_T=2` remains the best absolute point.
 
 ## Failure modes found during development
 
