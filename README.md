@@ -106,6 +106,8 @@ allowing more spread, but this spread is not correlated with task difficulty
 (low alignment, high variance). Neither reaches Pareto-optimal policy
 (exit 2 on on_eq, 1 on off_eq, mean ~1.25).
 
+<!-- TODO: Finding 6 (Pareto sweep of hidden_diff and logit_entropy; fill after run) -->
+
 ## Failure modes found during development
 
 These were real bugs/gotchas, worth knowing for anyone reproducing:
@@ -132,8 +134,7 @@ These were real bugs/gotchas, worth knowing for anyone reproducing:
   2610.09013).
 - **Suboptimal gate.** `gate_q` uses 33% more loops than necessary for the
   same loss — uniform entropy reg does not move gate to Pareto frontier.
-- **Random exit and other exit methods are stubbed.** Only `static_T` and
-  `gate_q` are fully implemented.
+- **Random exit is a stub.** static_T, gate_q, hidden_diff, logit_entropy are fully implemented.
 
 ## Related work
 

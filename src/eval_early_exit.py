@@ -1,8 +1,9 @@
-"""Early-exit evaluation across 5 exit methods (static and gate_q implemented; others stubbed)."""
+"""Early-exit evaluation across 5 exit methods (static, gate_q, hidden_diff, logit_entropy implemented; random stubbed)."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from typing import Dict, List
@@ -72,6 +73,121 @@ def eval_logit_entropy_stub(tau: float = 1.0) -> Dict[str, object]:
 
 
 @torch.no_grad()
+def eval_hidden_diff_sweep(
+    model: LoopedGPT,
+    input_ids: torch.Tensor,
+    targets: torch.Tensor,
+    epsilons: List[float],
+) -> List[Dict[str, object]]:
+    """Sweep hidden-state diff thresholds: exit at first t where ||h_t - h_{t-1}||_2 < eps."""
+    out = model(input_ids, return_logits=True, return_hidden=True)
+    logits_list: List[torch.Tensor] = out["logits"]          # type: ignore[assignment]
+    hidden_states: List[torch.Tensor] = out["hidden_states"]  # type: ignore[assignment]
+
+    bsz, seq_len = targets.shape
+    t_max = len(logits_list)
+
+    norms = torch.stack(
+        [
+            torch.linalg.vector_norm(hidden_states[t] - hidden_states[t - 1], ord=2, dim=-1)
+            for t in range(1, t_max + 1)
+        ],
+        dim=-1,
+    )  # [B, S, T_max]
+
+    per_step_ce = torch.stack(
+        [
+            F.cross_entropy(
+                logits_t.reshape(bsz * seq_len, -1),
+                targets.reshape(bsz * seq_len),
+                reduction="none",
+            ).view(bsz, seq_len)
+            for logits_t in logits_list
+        ],
+        dim=-1,
+    )  # [B, S, T_max]
+
+    results: List[Dict[str, object]] = []
+    for eps in epsilons:
+        below = norms < eps
+        has_below = below.any(dim=-1)
+        first_idx = torch.argmax(below.to(torch.int64), dim=-1)
+        exit_idx = torch.where(has_below, first_idx, torch.full_like(first_idx, t_max - 1))
+        chosen_loss = per_step_ce.gather(-1, exit_idx.unsqueeze(-1)).squeeze(-1)
+        avg_exit_step = (exit_idx.float() + 1.0).mean().item()
+        loss_on_eq, loss_off_eq = _eq_split(chosen_loss, input_ids)
+        results.append(
+            {
+                "method": f"hidden_diff(eps={eps:.0e})",
+                "threshold": float(eps),
+                "avg_exit_step": float(avg_exit_step),
+                "val_loss": float(chosen_loss.mean().item()),
+                "loss_on_eq": float(loss_on_eq.item()),
+                "loss_off_eq": float(loss_off_eq.item()),
+                "fallback_frac": float((~has_below).float().mean().item()),
+            }
+        )
+    return results
+
+
+@torch.no_grad()
+def eval_logit_entropy_sweep(
+    model: LoopedGPT,
+    input_ids: torch.Tensor,
+    targets: torch.Tensor,
+    taus: List[float],
+) -> List[Dict[str, object]]:
+    """Sweep logit-entropy thresholds: exit at first t where H(softmax(logits_t)) < tau."""
+    out = model(input_ids, return_logits=True)
+    logits_list: List[torch.Tensor] = out["logits"]  # type: ignore[assignment]
+
+    bsz, seq_len = targets.shape
+    t_max = len(logits_list)
+
+    entropies_list: List[torch.Tensor] = []
+    for logits_t in logits_list:
+        p = F.softmax(logits_t, dim=-1)
+        log_p = torch.log(p.clamp_min(1e-8))
+        h = -(p * log_p).sum(dim=-1)  # [B, S]
+        entropies_list.append(h)
+    entropies = torch.stack(entropies_list, dim=-1)  # [B, S, T_max]
+
+    per_step_ce = torch.stack(
+        [
+            F.cross_entropy(
+                logits_t.reshape(bsz * seq_len, -1),
+                targets.reshape(bsz * seq_len),
+                reduction="none",
+            ).view(bsz, seq_len)
+            for logits_t in logits_list
+        ],
+        dim=-1,
+    )  # [B, S, T_max]
+
+    results: List[Dict[str, object]] = []
+    for tau in taus:
+        below = entropies < tau
+        has_below = below.any(dim=-1)
+        first_idx = torch.argmax(below.to(torch.int64), dim=-1)
+        exit_idx = torch.where(has_below, first_idx, torch.full_like(first_idx, t_max - 1))
+        chosen_loss = per_step_ce.gather(-1, exit_idx.unsqueeze(-1)).squeeze(-1)
+        avg_exit_step = (exit_idx.float() + 1.0).mean().item()
+        loss_on_eq, loss_off_eq = _eq_split(chosen_loss, input_ids)
+        results.append(
+            {
+                "method": f"logit_entropy(tau={tau})",
+                "threshold": float(tau),
+                "avg_exit_step": float(avg_exit_step),
+                "val_loss": float(chosen_loss.mean().item()),
+                "loss_on_eq": float(loss_on_eq.item()),
+                "loss_off_eq": float(loss_off_eq.item()),
+                "fallback_frac": float((~has_below).float().mean().item()),
+            }
+        )
+    return results
+
+
+@torch.no_grad()
 def eval_gate_q(
     model: LoopedGPT,
     input_ids: torch.Tensor,
@@ -137,6 +253,24 @@ def parse_args() -> argparse.Namespace:
         default="mixed",
         choices=["tiny_mano", "tiny_stories_stub", "mixed"],
     )
+    p.add_argument(
+        "--hidden_diff_eps_list",
+        type=str,
+        default="1e-3,3e-3,1e-2,3e-2,1e-1,3e-1",
+        help="Comma-separated epsilons for hidden_diff sweep.",
+    )
+    p.add_argument(
+        "--logit_entropy_tau_list",
+        type=str,
+        default="0.1,0.3,0.5,1.0,2.0,3.0",
+        help="Comma-separated taus for logit_entropy sweep.",
+    )
+    p.add_argument(
+        "--save_json",
+        type=str,
+        default=None,
+        help="If set, save the full all_results list as JSON to this path.",
+    )
     p.add_argument("--seed", type=int, default=123)
     return p.parse_args()
 
@@ -181,15 +315,19 @@ def main() -> None:
         else:
             input_ids, targets = x1, y1
 
+    eps_list = [float(x.strip()) for x in args.hidden_diff_eps_list.split(",") if x.strip()]
+    tau_list = [float(x.strip()) for x in args.logit_entropy_tau_list.split(",") if x.strip()]
+
     print(f"LoopedGPT early-exit eval | device={device} | {source}")
     print(f"eval batch: dataset={args.dataset} input_ids={tuple(input_ids.shape)} targets={tuple(targets.shape)}")
+    print(f"[sweep] hidden_diff: {len(eps_list)} epsilons | logit_entropy: {len(tau_list)} taus")
     print("-" * 100)
 
     all_results: List[Dict[str, object]] = []
     all_results.extend(eval_static(model, input_ids, targets))
     all_results.append(eval_random_stub(expected_t=2.5))
-    all_results.append(eval_hidden_diff_stub())
-    all_results.append(eval_logit_entropy_stub())
+    all_results.extend(eval_hidden_diff_sweep(model, input_ids, targets, epsilons=eps_list))
+    all_results.extend(eval_logit_entropy_sweep(model, input_ids, targets, taus=tau_list))
     all_results.append(eval_gate_q(model, input_ids, targets, q=args.gate_q))
 
     for row in all_results:
@@ -204,10 +342,18 @@ def main() -> None:
             if off_eq is not None:
                 extra += f" | off_eq={float(off_eq):.4f}"
             if "fallback_frac" in row:
-                extra += f" | fallback={row['fallback_frac']}"
-            print(f"{method:16s} | avg_exit_step={avg_exit:.3f} | val_loss={float(row['val_loss']):.4f}{extra}")
+                extra += f" | fallback={float(row['fallback_frac']):.4f}"
+            print(f"{method:24s} | avg_exit_step={avg_exit:.3f} | val_loss={float(row['val_loss']):.4f}{extra}")
         else:
-            print(f"{method:16s} | avg_exit_step={avg_exit:.3f} | note={row.get('note', 'stub')}")
+            print(f"{method:24s} | avg_exit_step={avg_exit:.3f} | note={row.get('note', 'stub')}")
+
+    if args.save_json is not None:
+        out_dir = os.path.dirname(args.save_json)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(args.save_json, "w", encoding="utf-8") as f:
+            json.dump(all_results, f, indent=2)
+        print(f"saved json: {args.save_json}")
 
 
 if __name__ == "__main__":
