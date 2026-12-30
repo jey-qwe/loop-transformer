@@ -165,7 +165,14 @@ These were real bugs/gotchas, worth knowing for anyone reproducing:
   2610.09013).
 - **Suboptimal gate.** `gate_q` uses 33% more loops than necessary for the
   same loss — uniform entropy reg does not move gate to Pareto frontier.
-- **Random exit is a stub.** static_T, gate_q, hidden_diff, logit_entropy are fully implemented.
+- **Random exit is a stub.** `static_T`, `gate_q`, `hidden_diff`, and `logit_entropy` are fully implemented; `random` still returns a placeholder note. 
+
+## What's next
+
+- L=3 with `d_model=256, n_layers=6` (~6M params): does loop still help when task is harder?
+- 3 configs × 2 seeds: `12×1` vs `6×2` vs `3×4` on L=2 → full Pareto frontier.
+- Token-level adaptive regularization (weight entropy penalty per token by complexity).
+- Integrate `pareto_local_global.png` into the Results section.
 
 ## Related work
 
